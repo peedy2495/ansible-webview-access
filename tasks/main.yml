@@ -1,0 +1,4 @@
+---
+- name: Configure LibVirt WebControl accessibility guest service
+  ansible.builtin.import_tasks: configure.yml
+  become: true

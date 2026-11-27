@@ -1,0 +1,17 @@
+[Unit]
+Description=LibVirt WebControl accessibility bridge
+After=network.target display-manager.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/libvirt-webcontrol/agent.env
+ExecStart=/usr/bin/python3 /usr/local/lib/libvirt-webcontrol/agent.py --bind ${WEB_CONTROL_BIND} --port {{ webview_access_port | int }} --token-file /etc/libvirt-webcontrol/agent.token --cert /etc/libvirt-webcontrol/agent.crt --key /etc/libvirt-webcontrol/agent.key
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

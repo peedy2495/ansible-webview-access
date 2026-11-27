@@ -1,0 +1,173 @@
+---
+# Guest configuration; invoked with become from tasks/main.yml.
+- name: Check guest platform
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family == 'Debian'
+      - ansible_facts.service_mgr == 'systemd'
+      - webview_access_bind_address | length > 0
+      - webview_access_port | int > 0
+      - webview_access_port | int < 65536
+    fail_msg: Requires a Debian/Ubuntu desktop with systemd, a bind IP and a port between 1 and 65535.
+
+- name: Install guest requirements
+  ansible.builtin.apt:
+    name:
+      - python3
+      - python3-gi
+      - gir1.2-atspi-2.0
+      - at-spi2-core
+      - dbus-user-session
+      - util-linux
+      - openssl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install SPICE resolution agent when requested
+  ansible.builtin.apt:
+    name: spice-vdagent
+    state: present
+  when: webview_access_install_spice_vdagent | default(true) | bool
+
+- name: Validate guest IP and AT-SPI bindings
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "import ipaddress,sys,gi; ipaddress.ip_address(sys.argv[1]); gi.require_version('Atspi','2.0')"
+      - "{{ webview_access_bind_address }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Create guest directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /usr/local/lib/libvirt-webcontrol, mode: '0755' }
+    - { path: /etc/libvirt-webcontrol, mode: '0700' }
+
+- name: Install accessibility helper
+  ansible.builtin.copy:
+    src: agent.py
+    dest: /usr/local/lib/libvirt-webcontrol/agent.py
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart LibVirt WebControl guest agent
+
+- name: Install guest service unit
+  ansible.builtin.template:
+    src: libvirt-webcontrol-agent.service.j2
+    dest: /etc/systemd/system/libvirt-webcontrol-agent.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart LibVirt WebControl guest agent
+
+- name: Configure guest bind address
+  ansible.builtin.copy:
+    dest: /etc/libvirt-webcontrol/agent.env
+    content: "WEB_CONTROL_BIND={{ webview_access_bind_address }}\n"
+    owner: root
+    group: root
+    mode: '0600'
+  notify: Restart LibVirt WebControl guest agent
+
+- name: Generate token once and keep it across deployments
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import os, secrets
+        fd = os.open('/etc/libvirt-webcontrol/agent.token', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write(secrets.token_hex(32) + '\n')
+    creates: /etc/libvirt-webcontrol/agent.token
+  no_log: true
+  notify: Restart LibVirt WebControl guest agent
+
+- name: Generate TLS private key once
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/openssl
+      - genpkey
+      - -algorithm
+      - RSA
+      - -pkeyopt
+      - rsa_keygen_bits:2048
+      - -out
+      - /etc/libvirt-webcontrol/agent.key
+    creates: /etc/libvirt-webcontrol/agent.key
+  register: webview_access_tls_key
+  no_log: true
+
+- name: Check existing guest certificate
+  ansible.builtin.stat:
+    path: /etc/libvirt-webcontrol/agent.crt
+  register: webview_access_tls_cert
+
+- name: Check certificate IP
+  ansible.builtin.command:
+    argv: [/usr/bin/openssl, x509, -in, /etc/libvirt-webcontrol/agent.crt, -noout, -checkip, "{{ webview_access_bind_address }}"]
+  register: webview_access_tls_ip
+  changed_when: false
+  failed_when: false
+  when: webview_access_tls_cert.stat.exists and not ansible_check_mode
+
+- name: Check certificate validity for the next 30 days
+  ansible.builtin.command:
+    argv: [/usr/bin/openssl, x509, -in, /etc/libvirt-webcontrol/agent.crt, -noout, -checkend, '2592000']
+  register: webview_access_tls_expiry
+  changed_when: false
+  failed_when: false
+  when: webview_access_tls_cert.stat.exists and not ansible_check_mode
+
+- name: Create or renew self-signed guest certificate
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/openssl
+      - req
+      - -new
+      - -x509
+      - -key
+      - /etc/libvirt-webcontrol/agent.key
+      - -days
+      - '365'
+      - -subj
+      - /CN=libvirt-webcontrol-agent
+      - -addext
+      - "subjectAltName=IP:{{ webview_access_bind_address }}"
+      - -out
+      - /etc/libvirt-webcontrol/agent.crt
+  when: >-
+    not ansible_check_mode and
+    (not webview_access_tls_cert.stat.exists or webview_access_tls_key.changed or
+     webview_access_tls_ip.rc | default(1) != 0 or webview_access_tls_expiry.rc | default(1) != 0 or
+     webview_access_rotate_certificate | default(false) | bool)
+  notify: Restart LibVirt WebControl guest agent
+
+- name: Protect guest credentials
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: root
+    group: root
+    mode: '0600'
+  loop:
+    - /etc/libvirt-webcontrol/agent.token
+    - /etc/libvirt-webcontrol/agent.key
+    - /etc/libvirt-webcontrol/agent.crt
+  when: not ansible_check_mode
+
+- name: Enable and start the guest agent
+  ansible.builtin.systemd:
+    name: libvirt-webcontrol-agent.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode

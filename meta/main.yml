@@ -1,0 +1,18 @@
+---
+galaxy_info:
+  role_name: webview_access
+  namespace: peedy2495
+  author: peedy2495
+  description: Linux AT-SPI guest service for LibVirt WebControl
+  license: MIT
+  min_ansible_version: '2.13'
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - desktop
+    - accessibility
+    - libvirt
+dependencies: []

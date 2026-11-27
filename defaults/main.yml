@@ -1,0 +1,5 @@
+---
+webview_access_bind_address: "{{ ansible_facts.default_ipv4.address | default('') }}"
+webview_access_port: 17890
+webview_access_install_spice_vdagent: true
+webview_access_rotate_certificate: false
