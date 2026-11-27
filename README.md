@@ -30,6 +30,7 @@ webview_access_bind_address: "{{ ansible_facts.default_ipv4.address }}"
 webview_access_port: 17890
 webview_access_install_spice_vdagent: true
 webview_access_rotate_certificate: false
+webview_access_enable_toolkit_accessibility: true
 ```
 
 Bind-Adresse bei mehreren Interfaces ausdrücklich setzen. Sie muss vom App-Host erreichbar sein. Die Rolle installiert Pakete, Helper und systemd-Dienst, erzeugt einen individuellen Token und einen TLS-Schlüssel und erhält diese bei weiteren Durchläufen. Zertifikate werden bei geänderter IP, Ablauf innerhalb von 30 Tagen, neuem Schlüssel oder ausdrücklicher Rotation erneuert. Private Dateien liegen mit Modus 0600 in `/etc/libvirt-webcontrol/`.
@@ -37,6 +38,12 @@ Bind-Adresse bei mehreren Interfaces ausdrücklich setzen. Sie muss vom App-Host
 Nach dem Deployment müssen Token und öffentliches Zertifikat geschützt in die Gast-Zuordnung des App-Hosts übernommen werden. Die Rolle konfiguriert ausschließlich den Gast: keine App-Installation, keine Host-Zuordnung, keine Firewall- oder VM-Hardwareänderung. Ein Zertifikatswechsel erfordert eine Aktualisierung der gepinnten Zertifikatsdatei auf dem App-Host.
 
 Der Dienst wählt die aktive grafische Sitzung auf `seat0` und führt AT-SPI-Zugriffe als deren Benutzer aus. Die Anwendungen müssen Accessibility veröffentlichen. Der Dienst benötigt root nur für Sitzungswahl und Benutzerwechsel. `spice-vdagent` unterstützt die Auflösungsanpassung; er liefert keinen Accessibility-Tree.
+
+Die Rolle aktiviert standardmäßig `org.gnome.desktop.interface toolkit-accessibility` als dconf-Vorgabe mit Sperre für Desktop und Debian/Ubuntu-GDM. Sie startet keinen Screenreader. Bestehende Benutzerprofile bleiben erhalten; `system-db:local` wird ergänzt. Neben `dconf update` wird bei vorhandenem `/usr/share/gdm/generate-config` GDMs separate Datenbank neu erzeugt. GDM wird nicht neu gestartet. Bereits laufende Desktops müssen für ein neu angelegtes Profil gegebenenfalls neu angemeldet werden.
+
+Die kompilierte Desktop-Datenbank `/etc/dconf/db/local` erhält ausdrücklich Modus `0644`, auch nach jedem Compile-Handler. Bereits vorhandene unlesbare Dateien werden repariert. Damit bleibt die Datenbank auch bei gehärteter umask für Desktopbenutzer lesbar.
+
+Mit `webview_access_enable_toolkit_accessibility: false` werden nur die vier eigenen Vorgabe-/Sperrdateien entfernt; vorhandene Benutzerpräferenzen und Profilreferenzen bleiben erhalten. Der Gastdienst unterstützt Protokoll 3 mit Objektaktionen, Fokus, Texteingabe und begrenzten AT-SPI-Tastatursequenzen auf X11. Bei einem privaten GDM-Sitzungsbus verwendet er dessen tatsächliche Adresse.
 
 ## Prüfen
 
@@ -50,4 +57,4 @@ python3 tests/check_role.py
 
 Die Test-Playbooks dienen zur Syntax- und Tag-Prüfung. Nicht ohne passende Zielkonfiguration als Deployment starten. `--check` lässt Laufzeitprüfungen, Zertifikatserzeugung und Dienststarts aus.
 
-Der Helper ist aus LibVirt WebControl, Stand `7f49651`, übernommen. MIT-Lizenz.
+Der Helper wird mit `guest/agent.py` aus LibVirt WebControl synchron gehalten. MIT-Lizenz.

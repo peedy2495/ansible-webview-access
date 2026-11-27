@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import pwd
+from pathlib import Path
 import re
 import ssl
 import subprocess
@@ -19,6 +20,28 @@ class AgentError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+KEYSYMS = {"Tab": 0xff09, "Return": 0xff0d, "Escape": 0xff1b, "space": 0x20,
+           "BackSpace": 0xff08, "Delete": 0xffff, "Home": 0xff50, "End": 0xff57,
+           "Left": 0xff51, "Up": 0xff52, "Right": 0xff53, "Down": 0xff54,
+           "Page_Up": 0xff55, "Page_Down": 0xff56, **{f"F{i}": 0xffbd + i for i in range(1, 13)}}
+MODIFIERS = {"Shift": 1, "Ctrl": 4, "Alt": 8, "Super": 64}
+
+
+def key_sequence(keys):
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 12:
+        raise AgentError("keys must contain between 1 and 12 key names or chords.")
+    result = []
+    for key in keys:
+        if not isinstance(key, str) or len(key) > 64:
+            raise AgentError("Invalid key chord.")
+        parts = key.split("+")
+        mods = parts[:-1]
+        if parts[-1] not in KEYSYMS or len(mods) != len(set(mods)) or any(m not in MODIFIERS for m in mods):
+            raise AgentError("Unsupported key or modifier.")
+        result.append((KEYSYMS[parts[-1]], sum(MODIFIERS[m] for m in mods)))
+    return result
 
 
 def integer(value, default, low, high):
@@ -81,9 +104,20 @@ def read_tree(root, query, atspi):
         result = {"path": obj_path, "id": obj_id, "role": obj.get_role_name(),
                   "name": (obj.get_name() or "")[:256], "childCount": child_count}
         states = obj.get_state_set().get_states()
+        state_names = [state.value_nick for state in states]
         result["states"] = [state.value_nick for state in states if state.value_nick in (
-            "focused", "enabled", "showing", "visible", "checked", "selected", "editable", "expanded", "defunct")]
+            "focused", "focusable", "enabled", "showing", "visible", "checked", "selected", "editable", "expanded", "defunct")]
         component = obj.get_component_iface()
+        operations = []
+        if component and ("focusable" in state_names or "focused" in state_names):
+            operations.append("focus")
+            if os.environ.get("WEB_CONTROL_SESSION_TYPE") == "x11":
+                operations.append("keys")
+        editable = obj.get_editable_text_iface()
+        if editable and "editable" in state_names:
+            operations.append("text")
+        if operations:
+            result["operations"] = operations
         if component:
             try:
                 r = component.get_extents(atspi.CoordType.SCREEN)
@@ -140,13 +174,58 @@ def invoke(root, query):
     check_identity(node, query["nodeId"])
     action = node.get_action_iface()
     if not action:
-        raise AgentError("This object has no accessibility actions. Use a screenshot click.")
+        raise AgentError("No native action interface. Inspect focus/text/keys in operations before using a screenshot.")
     names = [action.get_action_name(i) for i in range(action.get_n_actions())]
     if query.get("action") not in names:
         raise AgentError("Unknown accessibility action. Read the actions field again.")
     if not action.do_action(names.index(query["action"])):
         raise AgentError("The application rejected the accessibility action.", 409)
     return {"invoked": True, "path": query["path"], "nodeId": query["nodeId"], "action": query["action"]}
+
+
+def interact(root, operation, query, atspi):
+    if not isinstance(query.get("nodeId"), str) or not re.fullmatch(r"[a-f0-9]{24}", query["nodeId"]):
+        raise AgentError("nodeId from a fresh tree slice is required.")
+    sequence = key_sequence(query.get("keys")) if operation == "keys" else None
+    text = query.get("text")
+    if operation == "text" and (not isinstance(text, str) or len(text.encode("utf8")) > 1024 or "\0" in text):
+        raise AgentError("text must be a string of at most 1024 UTF-8 bytes without NUL.")
+    node = resolve(root, query.get("path", "/"))
+    check_identity(node, query["nodeId"])
+    names = {state.value_nick for state in node.get_state_set().get_states()}
+    if "defunct" in names or not {"enabled", "showing"}.issubset(names):
+        raise AgentError("Target is not enabled and showing.", 409)
+    if operation == "text":
+        editable = node.get_editable_text_iface()
+        if not editable or "editable" not in names:
+            raise AgentError("Target does not support editable text.")
+        if not editable.set_text_contents(text):
+            raise AgentError("The application rejected the text update.", 409)
+        return {"operation": operation, "written": True, "path": query["path"], "nodeId": query["nodeId"]}
+    if operation not in ("focus", "keys"):
+        raise AgentError("Unsupported interaction.")
+    if operation == "keys" and os.environ.get("WEB_CONTROL_SESSION_TYPE") != "x11":
+        raise AgentError("AT-SPI keyboard synthesis is currently supported only on X11.", 503)
+    component = node.get_component_iface()
+    if not component or not ({"focusable", "focused"} & names) or not component.grab_focus():
+        raise AgentError("Target could not receive keyboard focus.", 409)
+    if operation == "focus":
+        return {"operation": operation, "focused": True, "path": query["path"], "nodeId": query["nodeId"]}
+    # Verify the target again after changing focus, before generating input.
+    check_identity(resolve(root, query["path"]), query["nodeId"])
+    if "focused" not in {s.value_nick for s in node.get_state_set().get_states()}:
+        raise AgentError("Target lost keyboard focus.", 409)
+    for keysym, modifiers in sequence:
+        try:
+            if modifiers and not atspi.generate_keyboard_event(modifiers, None, atspi.KeySynthType.LOCKMODIFIERS):
+                raise AgentError("AT-SPI could not set keyboard modifiers.", 503)
+            if not atspi.generate_keyboard_event(keysym, None, atspi.KeySynthType.SYM):
+                raise AgentError("AT-SPI keyboard synthesis failed.", 503)
+        finally:
+            if modifiers:
+                atspi.generate_keyboard_event(modifiers, None, atspi.KeySynthType.UNLOCKMODIFIERS)
+    return {"operation": operation, "sent": True, "events": len(sequence), "path": query["path"],
+            "nodeId": query["nodeId"], "transport": "atspi-keyboard"}
 
 
 def graphical_session():
@@ -163,14 +242,48 @@ def graphical_session():
     return sorted(candidates, key=lambda item: item["class"] != "user")[0]
 
 
+def session_environment(session, proc_root="/proc"):
+    uid = session["uid"]
+    environment = {"DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+                   "XDG_RUNTIME_DIR": f"/run/user/{uid}", "WEB_CONTROL_SESSION_ID": session["id"],
+                   "WEB_CONTROL_SESSION_TYPE": session.get("type", "")}
+    # GDM can start a private session bus rather than the user's systemd bus.
+    # Only inspect processes owned by this UID in this exact logind scope.
+    # Desktop processes in a user-manager scope retain the standard bus fallback.
+    scope = f"session-{session['id']}.scope"
+    candidates = []
+    for process in Path(proc_root).iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            groups = (process / "cgroup").read_text().splitlines()
+            if not any(scope in line.split(":", 2)[-1].split("/") for line in groups):
+                continue
+            values = dict(item.split("=", 1) for item in (process / "environ").read_text().split("\0") if "=" in item)
+            bus = values.get("DBUS_SESSION_BUS_ADDRESS", "")
+            if not bus.startswith("unix:") or len(bus) > 4096:
+                continue
+            selected = {key: values[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DCONF_PROFILE") if values.get(key)}
+            priority = 0 if (process / "comm").read_text().strip() == "gnome-shell" else 1
+            candidates.append((priority, int(process.name), selected))
+        except (OSError, UnicodeError, ValueError):
+            continue  # Processes may exit while the session is inspected.
+    if candidates:
+        environment.update(min(candidates, key=lambda item: item[:2])[2])
+    return environment
+
+
 def dispatch(operation, query):
     session = graphical_session()
     if operation == "health":
-        return {"available": True, "provider": "atspi", "protocolVersion": 2, "session": session}
-    if operation not in ("tree", "invoke"):
+        return {"available": True, "provider": "atspi", "protocolVersion": 3, "session": session,
+                "operations": ["invoke", "focus", "text"] + (["keys"] if session["type"] == "x11" else [])}
+    if operation not in ("tree", "invoke", "focus", "text", "keys"):
         raise AgentError("Unknown operation.", 404)
     user = pwd.getpwuid(session["uid"]).pw_name
-    environment = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{session['uid']}/bus", "XDG_RUNTIME_DIR": f"/run/user/{session['uid']}", "WEB_CONTROL_SESSION_ID": session['id']}
+    environment = {**os.environ, **session_environment(session)}
     result = subprocess.run(["runuser", "-u", user, "--", "/usr/bin/python3", os.path.realpath(__file__), "--request"],
                             input=json.dumps({"operation": operation, "query": query}), capture_output=True, text=True,
                             timeout=12, env=environment)
@@ -201,7 +314,7 @@ def serve(args):
             try:
                 if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token):
                     raise AgentError("Unauthorized", 401)
-                if self.path not in ("/tree", "/invoke", "/health"):
+                if self.path not in ("/tree", "/invoke", "/health", "/focus", "/text", "/keys"):
                     raise AgentError("Not found", 404)
                 if self.headers.get("Content-Type") != "application/json":
                     raise AgentError("JSON required", 415)
@@ -250,7 +363,12 @@ def main():
             if root is None:
                 raise AgentError("No accessibility desktop is available.", 503)
             operation = request["operation"]
-            result = read_tree(root, request["query"], Atspi) if operation == "tree" else invoke(root, request["query"])
+            if operation == "tree":
+                result = read_tree(root, request["query"], Atspi)
+            elif operation == "invoke":
+                result = invoke(root, request["query"])
+            else:
+                result = interact(root, operation, request["query"], Atspi)
         except Exception as error:
             result = {"error": str(error), "status": getattr(error, "status", 503)}
         print(json.dumps(result, ensure_ascii=False))

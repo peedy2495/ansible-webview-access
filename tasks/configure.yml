@@ -18,11 +18,15 @@
       - gir1.2-atspi-2.0
       - at-spi2-core
       - dbus-user-session
+      - dconf-cli
       - util-linux
       - openssl
     state: present
     update_cache: true
     cache_valid_time: 3600
+
+- name: Configure desktop and greeter accessibility policy
+  ansible.builtin.import_tasks: accessibility.yml
 
 - name: Install SPICE resolution agent when requested
   ansible.builtin.apt:

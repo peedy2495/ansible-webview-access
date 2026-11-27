@@ -6,3 +6,27 @@
     daemon_reload: true
     state: restarted
   when: not ansible_check_mode
+
+- name: Update WebControl desktop accessibility database
+  listen: Refresh WebControl accessibility configuration
+  become: true
+  ansible.builtin.command:
+    argv: [dconf, update]
+  when: not ansible_check_mode
+
+- name: Rebuild Debian GDM accessibility database
+  listen: Refresh WebControl accessibility configuration
+  become: true
+  ansible.builtin.command:
+    argv: [/usr/share/gdm/generate-config]
+  when: not ansible_check_mode and webview_access_gdm_generator.stat.exists
+
+- name: Keep compiled desktop accessibility database readable under hardened umasks
+  listen: Refresh WebControl accessibility configuration
+  become: true
+  ansible.builtin.file:
+    path: /etc/dconf/db/local
+    owner: root
+    group: root
+    mode: '0644'
+  when: not ansible_check_mode

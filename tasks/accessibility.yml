@@ -1,0 +1,95 @@
+---
+- name: Check Debian GDM configuration generator
+  ansible.builtin.stat:
+    path: /usr/share/gdm/generate-config
+  register: webview_access_gdm_generator
+
+- name: Manage toolkit accessibility defaults and locks
+  when: webview_access_enable_toolkit_accessibility | default(true) | bool
+  block:
+    - name: Create local desktop accessibility policy directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - /etc/dconf/profile
+        - /etc/dconf/db/local.d/locks
+
+    - name: Check existing desktop dconf profile
+      ansible.builtin.stat:
+        path: /etc/dconf/profile/user
+      register: webview_access_user_profile
+
+    - name: Create standard desktop profile when absent
+      ansible.builtin.copy:
+        dest: /etc/dconf/profile/user
+        content: "user-db:user\nsystem-db:local\n"
+        owner: root
+        group: root
+        mode: '0644'
+      when: not webview_access_user_profile.stat.exists
+      notify: Refresh WebControl accessibility configuration
+
+    - name: Add local policy database to existing desktop profile
+      ansible.builtin.lineinfile:
+        path: /etc/dconf/profile/user
+        line: system-db:local
+        state: present
+      notify: Refresh WebControl accessibility configuration
+
+    - name: Enable and lock toolkit accessibility for desktop users
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - dest: /etc/dconf/db/local.d/95-webview-access
+          content: "# Managed by LibVirt WebControl\n[org/gnome/desktop/interface]\ntoolkit-accessibility=true\n"
+        - dest: /etc/dconf/db/local.d/locks/95-webview-access
+          content: "/org/gnome/desktop/interface/toolkit-accessibility\n"
+      notify: Refresh WebControl accessibility configuration
+
+    - name: Enable and lock toolkit accessibility for Debian GDM
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - dest: /usr/share/gdm/dconf/95-webview-access
+          content: "# Managed by LibVirt WebControl\n[org/gnome/desktop/interface]\ntoolkit-accessibility=true\n"
+        - dest: /usr/share/gdm/dconf/locks/95-webview-access
+          content: "/org/gnome/desktop/interface/toolkit-accessibility\n"
+      when: webview_access_gdm_generator.stat.exists
+      notify: Refresh WebControl accessibility configuration
+
+    - name: Check compiled local accessibility database
+      ansible.builtin.stat:
+        path: /etc/dconf/db/local
+      register: webview_access_local_database
+
+    - name: Repair readability of an existing local accessibility database
+      ansible.builtin.file:
+        path: /etc/dconf/db/local
+        owner: root
+        group: root
+        mode: '0644'
+      when: webview_access_local_database.stat.exists
+
+- name: Remove only managed toolkit policy when explicitly disabled
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/dconf/db/local.d/95-webview-access
+    - /etc/dconf/db/local.d/locks/95-webview-access
+    - /usr/share/gdm/dconf/95-webview-access
+    - /usr/share/gdm/dconf/locks/95-webview-access
+  when: not (webview_access_enable_toolkit_accessibility | default(true) | bool)
+  notify: Refresh WebControl accessibility configuration
