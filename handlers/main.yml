@@ -1,5 +1,6 @@
 ---
 - name: Restart LibVirt WebControl guest agent
+  become: true
   ansible.builtin.systemd:
     name: libvirt-webcontrol-agent.service
     daemon_reload: true

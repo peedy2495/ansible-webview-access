@@ -13,6 +13,7 @@ from jinja2 import Environment
 
 root = Path(__file__).resolve().parents[1]
 tasks = yaml.safe_load((root / "tasks/configure.yml").read_text())
+assert all(handler.get("become") is True for handler in yaml.safe_load((root / "handlers/main.yml").read_text()))
 for filename in root.rglob("*.yml"):
     yaml.safe_load(filename.read_text())
 ast.parse((root / "files/agent.py").read_text())
